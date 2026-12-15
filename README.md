@@ -34,47 +34,35 @@ or
 We provide a simple example of how to use the client.
 
 ```typescript
-import { EncryptionContexts } from "./sessions";
-
-const config: PseudonymServiceConfig = {
-  blindedGlobalPrivateKey: BlindedGlobalSecretKey.fromHex(
-    "dacec694506fa1c1ab562059174b022151acab4594723614811eaaa93a9c5908",
-  ),
-  globalPublicKey: GlobalPublicKey.fromHex(
-    "3025b1584bc729154f33071f73bb9499509bb504f887496ba86cb57e88d5dc62",
-  ),
-  transcryptors: [
-    new TranscryptorConfig("test_system_1", "http://localhost:8080"),
-    new TranscryptorConfig("test_system_2", "http://localhost:8081"),
-  ],
-};
-
-const authTokens = new new Map([
-  ["test_system_1", "test_token_1"],
-  ["test_system_2", "test_token_2"],
-])();
-
-const encryptedPseudonym = EncryptedPseudonym.fromBase64(
-  "nr3FRadpFFGCFksYgrloo5J2V9j7JJWcUeiNBna66y78lwMia2-l8He4FfJPoAjuHCpH-8B0EThBr8DS3glHJw==",
-);
-
-const sessions = new EncryptionContexts(
+const auths = SystemAuths.fromTokens(
   new Map([
-    ["test_system_1", "session_1"],
-    ["test_system_2", "session_2"],
+    ["test_system_1", "test_token_1"],
+    ["test_system_2", "test_token_2"],
   ]),
 );
+const service = await PseudonymService.new(config, auths);
+await service.init();
 
-const domainFrom = "domain1";
-const domainTo = "domain2";
+// The sender encrypts a batch. It contains the public key it is encrypted under, and has to be sent
+// along with the sessions.
+const [batch, sessions] = await service.encryptBatch(values);
 
-const service = new PseudonymService(config, authTokens);
-const result = await service.pseudonymize(
-  encryptedPseudonym,
+// The receiver has it transcrypted to its own domain and session, and decrypts it.
+const received = await service.transcryptBatch(
+  batch,
   sessions,
-  domainFrom,
-  domainTo,
+  "domain1",
+  "domain2",
 );
-const pseudonym = await service.decryptPseudonym(result);
-console.log(pseudonym.asHex());
+const decrypted = service.decryptBatch(received.items);
+
+// For a single item, send the public key along separately.
+const [encrypted, contexts, publicKey] = await service.encrypt(pseudonym);
+const result = await service.pseudonymize(
+  encrypted,
+  publicKey,
+  contexts,
+  "domain1",
+  "domain2",
+);
 ```

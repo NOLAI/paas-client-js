@@ -1,17 +1,17 @@
 import {
   Attribute,
   BlindedAttributeGlobalSecretKey,
-  BlindedGlobalKeys,
+  BlindedGlobalSecretKeys,
   BlindedPseudonymGlobalSecretKey,
   Client as PEPClient,
   EncryptedAttribute,
   EncryptedPseudonym,
-  EncryptedPEPJSONValue,
+  EncryptedPepJsonValue,
   LongAttribute,
   LongEncryptedAttribute,
   LongEncryptedPseudonym,
   LongPseudonym,
-  PEPJSONValue,
+  PepJsonValue,
   Pseudonym,
   SessionKeys,
   SessionKeyShares,
@@ -22,10 +22,16 @@ import {
   AnyEncryptedPseudonym,
   AnyEncryptedAttribute,
   AnyEncryptedData,
+  Conversion,
+  EncryptedBatch,
+  PublicKey,
+  PublicKeyOf,
+  PublicKeys,
 } from "./messages.js";
 import {
   TranscryptorClient,
   TranscryptorError,
+  TranscryptorErrorType,
 } from "./transcryptor_client.js";
 import { EncryptionContext, EncryptionContexts, SystemId } from "./sessions.js";
 import { PAASConfig } from "./config.js";
@@ -292,7 +298,7 @@ export class PseudonymService {
       }
     }
 
-    const bgk = new BlindedGlobalKeys(
+    const bgk = new BlindedGlobalSecretKeys(
       BlindedPseudonymGlobalSecretKey.fromHex(
         this.config.blinded_global_keys.pseudonym,
       ),
@@ -361,369 +367,217 @@ export class PseudonymService {
   }
 
   /**
-   * Pseudonymize an encrypted pseudonym through all transcryptors.
-   * Polymorphic: accepts both EncryptedPseudonym and LongEncryptedPseudonym.
+   * Call `convert` for every transcryptor in turn. If one of them does not know our session (any
+   * more), start a new session with it and try again.
+   */
+  private async throughTranscryptors(
+    sessionsFrom: EncryptionContexts,
+    convert: (
+      transcryptor: TranscryptorClient,
+      conversion: Conversion,
+    ) => Promise<void>,
+    domainFrom?: PseudonymizationDomain,
+    domainTo?: PseudonymizationDomain,
+  ): Promise<void> {
+    if (!this.pepCryptoClient) {
+      await this.init();
+    }
+
+    for (const [index, transcryptor] of this.transcryptors.entries()) {
+      const systemId = transcryptor.getSystemId();
+      const sessionFrom = sessionsFrom.get(systemId);
+      if (!sessionFrom) {
+        throw PseudonymServiceError.missingSession(systemId);
+      }
+      // Reads the session of the transcryptor anew for every attempt.
+      const attempt = async () => {
+        const sessionTo = transcryptor.getSessionId();
+        if (!sessionTo) {
+          throw PseudonymServiceError.uninitializedTranscryptor();
+        }
+        await convert(transcryptor, {
+          // eslint-disable-next-line camelcase
+          domain_from: domainFrom,
+          // eslint-disable-next-line camelcase
+          domain_to: domainTo,
+          // eslint-disable-next-line camelcase
+          session_from: sessionFrom,
+          // eslint-disable-next-line camelcase
+          session_to: sessionTo,
+        });
+      };
+
+      try {
+        try {
+          await attempt();
+        } catch (error) {
+          if (
+            error instanceof TranscryptorError &&
+            error.type === TranscryptorErrorType.InvalidSession
+          ) {
+            await this.refreshSession(index);
+            await attempt();
+          } else {
+            throw error;
+          }
+        }
+      } catch (error) {
+        if (error instanceof TranscryptorError) {
+          throw PseudonymServiceError.transcryptorError(error);
+        }
+        throw error;
+      }
+    }
+  }
+
+  /**
+   * Transform an encrypted pseudonym into your own pseudonym.
+   * `publicKey` is the key it is encrypted under: that of the sender, see getPublicKeys.
    */
   public async pseudonymize<T extends AnyEncryptedPseudonym>(
-    encryptedPseudonym: T,
+    encrypted: T,
+    publicKey: PublicKeyOf<T>,
     sessionsFrom: EncryptionContexts,
     domainFrom: PseudonymizationDomain,
     domainTo: PseudonymizationDomain,
   ): Promise<T> {
-    if (!this.pepCryptoClient) {
-      await this.init();
-    }
-
-    let result = encryptedPseudonym;
-
-    // Pseudonymize through each transcryptor
-    for (let i = 0; i < this.transcryptors.length; i++) {
-      const transcryptor = this.transcryptors[i];
-      const systemId = transcryptor.getSystemId();
-
-      const sessionFrom = sessionsFrom.get(systemId);
-      if (!sessionFrom) {
-        throw PseudonymServiceError.missingSession(systemId);
-      }
-
-      const sessionTo = transcryptor.getSessionId();
-      if (!sessionTo) {
-        throw PseudonymServiceError.uninitializedTranscryptor();
-      }
-
-      try {
-        result = await transcryptor.pseudonymize(
-          result,
-          domainFrom,
-          domainTo,
-          sessionFrom,
-          sessionTo,
+    let data = { result: encrypted, publicKey };
+    await this.throughTranscryptors(
+      sessionsFrom,
+      async (transcryptor, conversion) => {
+        data = await transcryptor.convert(
+          "pseudonymize",
+          data.result,
+          data.publicKey,
+          conversion,
         );
-      } catch (error) {
-        if (
-          error instanceof TranscryptorError &&
-          error.type === "InvalidSession"
-        ) {
-          // If session is invalid, refresh it and try again
-          await this.refreshSession(i);
-
-          result = await transcryptor.pseudonymize(
-            result,
-            domainFrom,
-            domainTo,
-            sessionFrom,
-            sessionTo,
-          );
-        } else if (error instanceof TranscryptorError) {
-          throw PseudonymServiceError.transcryptorError(error);
-        } else {
-          throw error;
-        }
-      }
-    }
-
-    return result;
+      },
+      domainFrom,
+      domainTo,
+    );
+    return data.result;
   }
 
   /**
-   * Pseudonymize a batch of encrypted pseudonyms through all transcryptors.
-   * Polymorphic: accepts both EncryptedPseudonym[] and LongEncryptedPseudonym[].
+   * Transform a batch of encrypted pseudonyms into your own pseudonyms.
+   * The order of the result is different, to prevent linking.
    */
   public async pseudonymizeBatch<T extends AnyEncryptedPseudonym>(
-    encryptedPseudonyms: T[],
+    encrypted: EncryptedBatch<T>,
     sessionsFrom: EncryptionContexts,
     domainFrom: PseudonymizationDomain,
     domainTo: PseudonymizationDomain,
-  ): Promise<T[]> {
-    if (!this.pepCryptoClient) {
-      await this.init();
-    }
-
-    let result = encryptedPseudonyms;
-
-    // Pseudonymize through each transcryptor
-    for (let i = 0; i < this.transcryptors.length; i++) {
-      const transcryptor = this.transcryptors[i];
-      const systemId = transcryptor.getSystemId();
-
-      const sessionFrom = sessionsFrom.get(systemId);
-      if (!sessionFrom) {
-        throw PseudonymServiceError.missingSession(systemId);
-      }
-
-      const sessionTo = transcryptor.getSessionId();
-      if (!sessionTo) {
-        throw PseudonymServiceError.uninitializedTranscryptor();
-      }
-
-      try {
-        result = await transcryptor.pseudonymizeBatch(
-          result,
-          domainFrom,
-          domainTo,
-          sessionFrom,
-          sessionTo,
+  ): Promise<EncryptedBatch<T>> {
+    let batch = encrypted;
+    await this.throughTranscryptors(
+      sessionsFrom,
+      async (transcryptor, conversion) => {
+        batch = await transcryptor.convertBatch(
+          "pseudonymize",
+          batch,
+          conversion,
         );
-      } catch (error) {
-        if (
-          error instanceof TranscryptorError &&
-          error.type === "InvalidSession"
-        ) {
-          // If session is invalid, refresh it and try again
-          await this.refreshSession(i);
-
-          result = await transcryptor.pseudonymizeBatch(
-            result,
-            domainFrom,
-            domainTo,
-            sessionFrom,
-            sessionTo,
-          );
-        } else if (error instanceof TranscryptorError) {
-          throw PseudonymServiceError.transcryptorError(error);
-        } else {
-          throw error;
-        }
-      }
-    }
-
-    return result;
+      },
+      domainFrom,
+      domainTo,
+    );
+    return batch;
   }
 
   /**
-   * Rekey an encrypted data point through all transcryptors.
-   * Polymorphic: accepts both EncryptedAttribute and LongEncryptedAttribute.
+   * Transform an attribute encrypted in another session into one you can decrypt.
+   * `publicKey` is the key it is encrypted under: that of the sender, see getPublicKeys.
    */
   public async rekey<T extends AnyEncryptedAttribute>(
-    encryptedAttribute: T,
+    encrypted: T,
+    publicKey: PublicKeyOf<T>,
     sessionsFrom: EncryptionContexts,
   ): Promise<T> {
-    if (!this.pepCryptoClient) {
-      await this.init();
-    }
-
-    let result = encryptedAttribute;
-
-    // Rekey through each transcryptor
-    for (let i = 0; i < this.transcryptors.length; i++) {
-      const transcryptor = this.transcryptors[i];
-      const systemId = transcryptor.getSystemId();
-
-      const sessionFrom = sessionsFrom.get(systemId);
-      if (!sessionFrom) {
-        throw PseudonymServiceError.missingSession(systemId);
-      }
-
-      const sessionTo = transcryptor.getSessionId();
-      if (!sessionTo) {
-        throw PseudonymServiceError.uninitializedTranscryptor();
-      }
-
-      try {
-        result = await transcryptor.rekey(result, sessionFrom, sessionTo);
-      } catch (error) {
-        if (
-          error instanceof TranscryptorError &&
-          error.type === "InvalidSession"
-        ) {
-          // If session is invalid, refresh it and try again
-          await this.refreshSession(i);
-
-          result = await transcryptor.rekey(result, sessionFrom, sessionTo);
-        } else if (error instanceof TranscryptorError) {
-          throw PseudonymServiceError.transcryptorError(error);
-        } else {
-          throw error;
-        }
-      }
-    }
-
-    return result;
+    let data = { result: encrypted, publicKey };
+    await this.throughTranscryptors(
+      sessionsFrom,
+      async (transcryptor, conversion) => {
+        data = await transcryptor.convert(
+          "rekey",
+          data.result,
+          data.publicKey,
+          conversion,
+        );
+      },
+    );
+    return data.result;
   }
 
   /**
-   * Rekey a batch of encrypted data points through all transcryptors.
-   * Polymorphic: accepts both EncryptedAttribute[] and LongEncryptedAttribute[].
+   * Transform a batch of attributes encrypted in another session into ones you can decrypt.
+   * The order of the result is different, to prevent linking.
    */
   public async rekeyBatch<T extends AnyEncryptedAttribute>(
-    encryptedAttributes: T[],
+    encrypted: EncryptedBatch<T>,
     sessionsFrom: EncryptionContexts,
-  ): Promise<T[]> {
-    if (!this.pepCryptoClient) {
-      await this.init();
-    }
-
-    let result = encryptedAttributes;
-
-    // Rekey through each transcryptor
-    for (let i = 0; i < this.transcryptors.length; i++) {
-      const transcryptor = this.transcryptors[i];
-      const systemId = transcryptor.getSystemId();
-
-      const sessionFrom = sessionsFrom.get(systemId);
-      if (!sessionFrom) {
-        throw PseudonymServiceError.missingSession(systemId);
-      }
-
-      const sessionTo = transcryptor.getSessionId();
-      if (!sessionTo) {
-        throw PseudonymServiceError.uninitializedTranscryptor();
-      }
-
-      try {
-        result = await transcryptor.rekeyBatch(result, sessionFrom, sessionTo);
-      } catch (error) {
-        if (
-          error instanceof TranscryptorError &&
-          error.type === "InvalidSession"
-        ) {
-          // If session is invalid, refresh it and try again
-          await this.refreshSession(i);
-
-          result = await transcryptor.rekeyBatch(
-            result,
-            sessionFrom,
-            sessionTo,
-          );
-        } else if (error instanceof TranscryptorError) {
-          throw PseudonymServiceError.transcryptorError(error);
-        } else {
-          throw error;
-        }
-      }
-    }
-
-    return result;
+  ): Promise<EncryptedBatch<T>> {
+    let batch = encrypted;
+    await this.throughTranscryptors(
+      sessionsFrom,
+      async (transcryptor, conversion) => {
+        batch = await transcryptor.convertBatch("rekey", batch, conversion);
+      },
+    );
+    return batch;
   }
 
   /**
-   * Transcrypt entity data through all transcryptors.
-   * Polymorphic: accepts EncryptedData, LongEncryptedData, or EncryptedPEPJSONValue.
+   * Transform encrypted data into data you can decrypt.
+   * `publicKey` is the key it is encrypted under: that of the sender, see getPublicKeys.
    */
   public async transcrypt<T extends AnyEncryptedData>(
     encrypted: T,
+    publicKey: PublicKeyOf<T>,
     sessionsFrom: EncryptionContexts,
     domainFrom: PseudonymizationDomain,
     domainTo: PseudonymizationDomain,
   ): Promise<T> {
-    if (!this.pepCryptoClient) {
-      await this.init();
-    }
-
-    let result = encrypted;
-
-    // Transcrypt through each transcryptor
-    for (let i = 0; i < this.transcryptors.length; i++) {
-      const transcryptor = this.transcryptors[i];
-      const systemId = transcryptor.getSystemId();
-
-      const sessionFrom = sessionsFrom.get(systemId);
-      if (!sessionFrom) {
-        throw PseudonymServiceError.missingSession(systemId);
-      }
-
-      const sessionTo = transcryptor.getSessionId();
-      if (!sessionTo) {
-        throw PseudonymServiceError.uninitializedTranscryptor();
-      }
-
-      try {
-        result = await transcryptor.transcrypt(
-          result,
-          domainFrom,
-          domainTo,
-          sessionFrom,
-          sessionTo,
+    let data = { result: encrypted, publicKey };
+    await this.throughTranscryptors(
+      sessionsFrom,
+      async (transcryptor, conversion) => {
+        data = await transcryptor.convert(
+          "transcrypt",
+          data.result,
+          data.publicKey,
+          conversion,
         );
-      } catch (error) {
-        if (
-          error instanceof TranscryptorError &&
-          error.type === "InvalidSession"
-        ) {
-          // If session is invalid, refresh it and try again
-          await this.refreshSession(i);
-
-          result = await transcryptor.transcrypt(
-            result,
-            domainFrom,
-            domainTo,
-            sessionFrom,
-            sessionTo,
-          );
-        } else if (error instanceof TranscryptorError) {
-          throw PseudonymServiceError.transcryptorError(error);
-        } else {
-          throw error;
-        }
-      }
-    }
-
-    return result;
+      },
+      domainFrom,
+      domainTo,
+    );
+    return data.result;
   }
 
   /**
-   * Transcrypt a batch of entity data through all transcryptors.
-   * Polymorphic: accepts EncryptedData[], LongEncryptedData[], or EncryptedPEPJSONValue[].
+   * Transform a batch of encrypted data into data you can decrypt.
+   * The order of the result is different, to prevent linking.
    */
   public async transcryptBatch<T extends AnyEncryptedData>(
-    encrypted: T[],
+    encrypted: EncryptedBatch<T>,
     sessionsFrom: EncryptionContexts,
     domainFrom: PseudonymizationDomain,
     domainTo: PseudonymizationDomain,
-  ): Promise<T[]> {
-    if (!this.pepCryptoClient) {
-      await this.init();
-    }
-
-    let result = encrypted;
-
-    // Transcrypt through each transcryptor
-    for (let i = 0; i < this.transcryptors.length; i++) {
-      const transcryptor = this.transcryptors[i];
-      const systemId = transcryptor.getSystemId();
-
-      const sessionFrom = sessionsFrom.get(systemId);
-      if (!sessionFrom) {
-        throw PseudonymServiceError.missingSession(systemId);
-      }
-
-      const sessionTo = transcryptor.getSessionId();
-      if (!sessionTo) {
-        throw PseudonymServiceError.uninitializedTranscryptor();
-      }
-
-      try {
-        result = await transcryptor.transcryptBatch(
-          result,
-          domainFrom,
-          domainTo,
-          sessionFrom,
-          sessionTo,
+  ): Promise<EncryptedBatch<T>> {
+    let batch = encrypted;
+    await this.throughTranscryptors(
+      sessionsFrom,
+      async (transcryptor, conversion) => {
+        batch = await transcryptor.convertBatch(
+          "transcrypt",
+          batch,
+          conversion,
         );
-      } catch (error) {
-        if (
-          error instanceof TranscryptorError &&
-          error.type === "InvalidSession"
-        ) {
-          // If session is invalid, refresh it and try again
-          await this.refreshSession(i);
-
-          result = await transcryptor.transcryptBatch(
-            result,
-            domainFrom,
-            domainTo,
-            sessionFrom,
-            sessionTo,
-          );
-        } else if (error instanceof TranscryptorError) {
-          throw PseudonymServiceError.transcryptorError(error);
-        } else {
-          throw error;
-        }
-      }
-    }
-
-    return result;
+      },
+      domainFrom,
+      domainTo,
+    );
+    return batch;
   }
 
   /**
@@ -731,30 +585,48 @@ export class PseudonymService {
    */
   public async encrypt(
     message: Pseudonym,
-  ): Promise<[EncryptedPseudonym, EncryptionContexts]>;
+  ): Promise<
+    [EncryptedPseudonym, EncryptionContexts, PublicKeyOf<EncryptedPseudonym>]
+  >;
   public async encrypt(
     message: Attribute,
-  ): Promise<[EncryptedAttribute, EncryptionContexts]>;
+  ): Promise<
+    [EncryptedAttribute, EncryptionContexts, PublicKeyOf<EncryptedAttribute>]
+  >;
   public async encrypt(
     message: LongPseudonym,
-  ): Promise<[LongEncryptedPseudonym, EncryptionContexts]>;
+  ): Promise<
+    [
+      LongEncryptedPseudonym,
+      EncryptionContexts,
+      PublicKeyOf<LongEncryptedPseudonym>,
+    ]
+  >;
   public async encrypt(
     message: LongAttribute,
-  ): Promise<[LongEncryptedAttribute, EncryptionContexts]>;
+  ): Promise<
+    [
+      LongEncryptedAttribute,
+      EncryptionContexts,
+      PublicKeyOf<LongEncryptedAttribute>,
+    ]
+  >;
   public async encrypt(
-    message: PEPJSONValue,
-  ): Promise<[EncryptedPEPJSONValue, EncryptionContexts]>;
+    message: PepJsonValue,
+  ): Promise<
+    [
+      EncryptedPepJsonValue,
+      EncryptionContexts,
+      PublicKeyOf<EncryptedPepJsonValue>,
+    ]
+  >;
   /**
    * Encrypt a message using the PEPClient.
-   * Polymorphic: accepts Pseudonym, Attribute, LongPseudonym, LongAttribute, or PEPJSONValue.
+   * Polymorphic: accepts Pseudonym, Attribute, LongPseudonym, LongAttribute, or PepJsonValue.
    */
   public async encrypt(
     message:
-      | Pseudonym
-      | Attribute
-      | LongPseudonym
-      | LongAttribute
-      | PEPJSONValue,
+      Pseudonym | Attribute | LongPseudonym | LongAttribute | PepJsonValue,
   ): Promise<
     [
       (
@@ -762,9 +634,10 @@ export class PseudonymService {
         | EncryptedAttribute
         | LongEncryptedPseudonym
         | LongEncryptedAttribute
-        | EncryptedPEPJSONValue
+        | EncryptedPepJsonValue
       ),
       EncryptionContexts,
+      PublicKey | PublicKeys,
     ]
   > {
     if (!this.pepCryptoClient) {
@@ -780,7 +653,7 @@ export class PseudonymService {
       | EncryptedAttribute
       | LongEncryptedPseudonym
       | LongEncryptedAttribute
-      | EncryptedPEPJSONValue;
+      | EncryptedPepJsonValue;
 
     if (message instanceof Pseudonym) {
       encrypted = this.pepCryptoClient.encryptPseudonym(message);
@@ -790,13 +663,13 @@ export class PseudonymService {
       encrypted = this.pepCryptoClient.encryptLongPseudonym(message);
     } else if (message instanceof LongAttribute) {
       encrypted = this.pepCryptoClient.encryptLongData(message);
-    } else if (message instanceof PEPJSONValue) {
-      encrypted = this.pepCryptoClient.encryptJSON(message);
+    } else if (message instanceof PepJsonValue) {
+      encrypted = this.pepCryptoClient.encryptJson(message);
     } else {
-        throw new Error("Unsupported message type for encryption");
+      throw new Error("Unsupported message type for encryption");
     }
 
-    return [encrypted, this.getCurrentSessions()];
+    return [encrypted, this.getCurrentSessions(), this.publicKeyFor(message)];
   }
 
   /**
@@ -805,30 +678,27 @@ export class PseudonymService {
    */
   public async encryptBatch(
     messages: Pseudonym[],
-  ): Promise<[EncryptedPseudonym[], EncryptionContexts]>;
+  ): Promise<[EncryptedBatch<EncryptedPseudonym>, EncryptionContexts]>;
   public async encryptBatch(
     messages: Attribute[],
-  ): Promise<[EncryptedAttribute[], EncryptionContexts]>;
+  ): Promise<[EncryptedBatch<EncryptedAttribute>, EncryptionContexts]>;
   public async encryptBatch(
     messages: LongPseudonym[],
-  ): Promise<[LongEncryptedPseudonym[], EncryptionContexts]>;
+  ): Promise<[EncryptedBatch<LongEncryptedPseudonym>, EncryptionContexts]>;
   public async encryptBatch(
     messages: LongAttribute[],
-  ): Promise<[LongEncryptedAttribute[], EncryptionContexts]>;
+  ): Promise<[EncryptedBatch<LongEncryptedAttribute>, EncryptionContexts]>;
   public async encryptBatch(
-    messages: Pseudonym[] | Attribute[] | LongPseudonym[] | LongAttribute[] | PEPJSONValue[],
-  ): Promise<
-    [
-      (
-        | EncryptedPseudonym[]
-        | EncryptedAttribute[]
-        | LongEncryptedPseudonym[]
-        | LongEncryptedAttribute[]
-        | EncryptedPEPJSONValue[]
-      ),
-      EncryptionContexts,
-    ]
-  > {
+    messages: PepJsonValue[],
+  ): Promise<[EncryptedBatch<EncryptedPepJsonValue>, EncryptionContexts]>;
+  public async encryptBatch(
+    messages:
+      | Pseudonym[]
+      | Attribute[]
+      | LongPseudonym[]
+      | LongAttribute[]
+      | PepJsonValue[],
+  ): Promise<[EncryptedBatch<any>, EncryptionContexts]> {
     if (!this.pepCryptoClient) {
       await this.init();
     }
@@ -838,7 +708,10 @@ export class PseudonymService {
     }
 
     if (messages.length === 0) {
-      return [[], this.getCurrentSessions()];
+      return [
+        { items: [], publicKey: this.getPublicKeys() },
+        this.getCurrentSessions(),
+      ];
     }
 
     const first = messages[0];
@@ -847,7 +720,7 @@ export class PseudonymService {
       | EncryptedAttribute[]
       | LongEncryptedPseudonym[]
       | LongEncryptedAttribute[]
-      | EncryptedPEPJSONValue[];
+      | EncryptedPepJsonValue[];
 
     if (first instanceof Pseudonym) {
       encrypted = this.pepCryptoClient.encryptPseudonymBatch(
@@ -863,17 +736,49 @@ export class PseudonymService {
       );
     } else if (first instanceof LongAttribute) {
       encrypted = this.pepCryptoClient.encryptLongDataBatch(
-          messages as LongAttribute[],
+        messages as LongAttribute[],
       );
-    } else if (first instanceof PEPJSONValue) {
-      encrypted = this.pepCryptoClient.encryptJSONBatch(
-          messages as PEPJSONValue[],
+    } else if (first instanceof PepJsonValue) {
+      encrypted = this.pepCryptoClient.encryptJsonBatch(
+        messages as PepJsonValue[],
       );
     } else {
-        throw new Error("Unsupported message type for batch encryption");
+      throw new Error("Unsupported message type for batch encryption");
     }
 
-    return [encrypted, this.getCurrentSessions()];
+    return [
+      { items: encrypted, publicKey: this.publicKeyFor(first) },
+      this.getCurrentSessions(),
+    ];
+  }
+
+  /**
+   * Get the public keys of the current session. Whoever transcrypts something that was encrypted in
+   * it needs them. encrypt and encryptBatch return the one that is needed.
+   */
+  public getPublicKeys(): PublicKeys {
+    if (!this.pepCryptoClient) {
+      throw PseudonymServiceError.uninitializedPEPClient();
+    }
+    const keys = this.pepCryptoClient.dump().public();
+    return {
+      pseudonym: keys.pseudonym[0].toHex(),
+      attribute: keys.attribute[0].toHex(),
+    };
+  }
+
+  private publicKeyFor(
+    message:
+      Pseudonym | Attribute | LongPseudonym | LongAttribute | PepJsonValue,
+  ): PublicKey | PublicKeys {
+    const keys = this.getPublicKeys();
+    if (message instanceof Pseudonym || message instanceof LongPseudonym) {
+      return keys.pseudonym;
+    }
+    if (message instanceof Attribute || message instanceof LongAttribute) {
+      return keys.attribute;
+    }
+    return keys;
   }
 
   /**
@@ -901,10 +806,10 @@ export class PseudonymService {
   public decrypt(encrypted: EncryptedAttribute): Attribute;
   public decrypt(encrypted: LongEncryptedPseudonym): LongPseudonym;
   public decrypt(encrypted: LongEncryptedAttribute): LongAttribute;
-  public decrypt(encrypted: EncryptedPEPJSONValue): PEPJSONValue;
+  public decrypt(encrypted: EncryptedPepJsonValue): PepJsonValue;
   /**
    * Decrypt an encrypted message using the PEPClient.
-   * Polymorphic: accepts EncryptedPseudonym, EncryptedAttribute, LongEncryptedPseudonym, LongEncryptedAttribute, or EncryptedPEPJSONValue.
+   * Polymorphic: accepts EncryptedPseudonym, EncryptedAttribute, LongEncryptedPseudonym, LongEncryptedAttribute, or EncryptedPepJsonValue.
    */
   public decrypt(
     encrypted:
@@ -912,8 +817,8 @@ export class PseudonymService {
       | EncryptedAttribute
       | LongEncryptedPseudonym
       | LongEncryptedAttribute
-      | EncryptedPEPJSONValue,
-  ): Pseudonym | Attribute | LongPseudonym | LongAttribute | PEPJSONValue {
+      | EncryptedPepJsonValue,
+  ): Pseudonym | Attribute | LongPseudonym | LongAttribute | PepJsonValue {
     if (!this.pepCryptoClient) {
       throw PseudonymServiceError.uninitializedPEPClient();
     }
@@ -926,12 +831,10 @@ export class PseudonymService {
       return this.pepCryptoClient.decryptLongPseudonym(encrypted);
     } else if (encrypted instanceof LongEncryptedAttribute) {
       return this.pepCryptoClient.decryptLongData(encrypted);
-    } else if (encrypted instanceof EncryptedPEPJSONValue) {
-      return this.pepCryptoClient.decryptJSON(
-        encrypted,
-      );
+    } else if (encrypted instanceof EncryptedPepJsonValue) {
+      return this.pepCryptoClient.decryptJson(encrypted);
     } else {
-        throw new Error("Unsupported message type for decryption");
+      throw new Error("Unsupported message type for decryption");
     }
   }
 
@@ -943,14 +846,20 @@ export class PseudonymService {
   public decryptBatch(encrypted: EncryptedAttribute[]): Attribute[];
   public decryptBatch(encrypted: LongEncryptedPseudonym[]): LongPseudonym[];
   public decryptBatch(encrypted: LongEncryptedAttribute[]): LongAttribute[];
+  public decryptBatch(encrypted: EncryptedPepJsonValue[]): PepJsonValue[];
   public decryptBatch(
     encrypted:
       | EncryptedPseudonym[]
       | EncryptedAttribute[]
       | LongEncryptedPseudonym[]
       | LongEncryptedAttribute[]
-      | EncryptedPEPJSONValue[],
-  ): Pseudonym[] | Attribute[] | LongPseudonym[] | LongAttribute[] | PEPJSONValue[] {
+      | EncryptedPepJsonValue[],
+  ):
+    | Pseudonym[]
+    | Attribute[]
+    | LongPseudonym[]
+    | LongAttribute[]
+    | PepJsonValue[] {
     if (!this.pepCryptoClient) {
       throw PseudonymServiceError.uninitializedPEPClient();
     }
@@ -977,12 +886,12 @@ export class PseudonymService {
       return this.pepCryptoClient.decryptLongDataBatch(
         encrypted as LongEncryptedAttribute[],
       );
-    } else if (first instanceof EncryptedPEPJSONValue) {
-      return this.pepCryptoClient.decryptJSONBatch(
-        encrypted as EncryptedPEPJSONValue[],
+    } else if (first instanceof EncryptedPepJsonValue) {
+      return this.pepCryptoClient.decryptJsonBatch(
+        encrypted as EncryptedPepJsonValue[],
       );
     } else {
-        throw new Error("Unsupported message type for batch decryption");
+      throw new Error("Unsupported message type for batch decryption");
     }
   }
 }

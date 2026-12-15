@@ -1,63 +1,34 @@
 import {
   AttributeSessionKeyShare,
-  EncryptedAttribute,
-  EncryptedPseudonym,
-  LongEncryptedAttribute,
-  LongEncryptedPseudonym,
-  EncryptedPEPJSONValue,
   PseudonymSessionKeyShare,
   SessionKeyShares,
 } from "@nolai/libpep-wasm";
 
+import { codecOf } from "./codec.js";
 import {
-  PseudonymizationDomain,
-  VersionInfo,
-  StatusResponse,
-  StartSessionResponse,
-  SessionResponse,
+  AnyEncrypted,
+  BatchRequest,
+  BatchResponse,
+  Conversion,
+  EncryptedBatch,
   EndSessionRequest,
-  PseudonymizationRequest,
-  PseudonymizationResponse,
-  LongPseudonymizationRequest,
-  LongPseudonymizationResponse,
-  PseudonymizationBatchRequest,
-  PseudonymizationBatchResponse,
-  LongPseudonymizationBatchRequest,
-  LongPseudonymizationBatchResponse,
-  RekeyRequest,
-  RekeyResponse,
-  LongRekeyRequest,
-  LongRekeyResponse,
-  RekeyBatchRequest,
-  RekeyBatchResponse,
-  LongRekeyBatchRequest,
-  LongRekeyBatchResponse,
-  TranscryptionRequest,
-  TranscryptionResponse,
-  LongTranscryptionRequest,
-  LongTranscryptionResponse,
-  TranscryptionBatchRequest,
-  TranscryptionBatchResponse,
-  LongTranscryptionBatchRequest,
-  LongTranscryptionBatchResponse,
-  JsonTranscryptionRequest,
-  JsonTranscryptionResponse,
-  JsonTranscryptionBatchRequest,
-  JsonTranscryptionBatchResponse,
-  EncryptedData,
-  LongEncryptedData,
-  AnyEncryptedPseudonym,
-  AnyEncryptedAttribute,
-  AnyEncryptedData,
-  isLongEncryptedPseudonym,
-  isLongEncryptedAttribute,
-  isEncryptedPEPJSONValue,
-  isLongEncryptedData,
+  PublicKeyOf,
+  SessionResponse,
+  SingleRequest,
+  SingleResponse,
+  StartSessionResponse,
+  StatusResponse,
+  VersionInfo,
 } from "./messages.js";
 import { EncryptionContext, SystemId } from "./sessions.js";
 import { PAASConfig, TranscryptorConfig } from "./config.js";
 import { Auth } from "./auth.js";
 import { PseudonymServiceError } from "./pseudonym_service.js";
+
+/**
+ * What a transcryptor can do with encrypted data
+ */
+export type Operation = "pseudonymize" | "rekey" | "transcrypt";
 
 /**
  * Enum representing the state of a transcryptor
@@ -224,7 +195,8 @@ interface ErrorResponse {
 export class TranscryptorClient {
   config: TranscryptorConfig;
   sessionId: EncryptionContext | null = null;
-  keyShares: SessionKeyShares | null = null;
+  // In hex, because passing a wasm object to a function can consume it.
+  private keyShares: StartSessionResponse["session_key_shares"] | null = null;
   status: TranscryptorStatus;
   private auth: Auth;
   private apiBasePath = ""; // This should match paas_api::paths::API_BASE in Rust
@@ -261,7 +233,10 @@ export class TranscryptorClient {
   ): Promise<TranscryptorClient> {
     const client = new TranscryptorClient(config, auth);
     client.sessionId = sessionId;
-    client.keyShares = keyShares;
+    client.keyShares = {
+      pseudonym: keyShares.pseudonym.toHex(),
+      attribute: keyShares.attribute.toHex(),
+    };
     await client.checkStatus();
     return client;
   }
@@ -358,9 +333,9 @@ export class TranscryptorClient {
       // Check version compatibility
       const clientVersion = {
         // eslint-disable-next-line camelcase
-        protocol_version: "0.10.1",
+        protocol_version: "0.15.0",
         // eslint-disable-next-line camelcase
-        min_supported_version: "0.10.0",
+        min_supported_version: "0.15.0",
       } as VersionInfo;
 
       if (!this.isCompatibleVersion(status.version_info, clientVersion)) {
@@ -493,18 +468,11 @@ export class TranscryptorClient {
         await this.processResponse<StartSessionResponse>(response);
 
       this.sessionId = sessionData.session_id;
-      this.keyShares = new SessionKeyShares(
-        PseudonymSessionKeyShare.fromHex(
-          sessionData.session_key_shares.pseudonym,
-        ),
-        AttributeSessionKeyShare.fromHex(
-          sessionData.session_key_shares.attribute,
-        ),
-      );
+      this.keyShares = sessionData.session_key_shares;
 
       return {
         sessionId: sessionData.session_id,
-        keyShares: this.keyShares,
+        keyShares: this.getKeyShares()!,
       };
     } catch (error) {
       if (error instanceof TranscryptorError) {
@@ -578,536 +546,86 @@ export class TranscryptorClient {
     }
   }
 
-  // ===========================================================================
-  // Pseudonymization Methods
-  // ===========================================================================
-
   /**
-   * Pseudonymize an encrypted pseudonym.
-   * Polymorphic: accepts both EncryptedPseudonym and LongEncryptedPseudonym,
-   * automatically routes to the correct endpoint, and returns the same type.
+   * Have the transcryptor convert a single item.
+   * Accepts every type of encrypted data, and returns the same type with the public key that the
+   * result is encrypted under.
    */
-  async pseudonymize<T extends AnyEncryptedPseudonym>(
-    encryptedPseudonym: T,
-    domainFrom: PseudonymizationDomain,
-    domainTo: PseudonymizationDomain,
-    sessionFrom: EncryptionContext,
-    sessionTo: EncryptionContext,
-  ): Promise<T> {
-    try {
-      const isLong = isLongEncryptedPseudonym(encryptedPseudonym);
-      const endpoint = isLong
-        ? "/pseudonymize/long_pseudonym"
-        : "/pseudonymize/pseudonym";
-
-      const request: PseudonymizationRequest | LongPseudonymizationRequest = {
-        encrypted: isLong
-          ? (encryptedPseudonym as LongEncryptedPseudonym).serialize()
-          : (encryptedPseudonym as EncryptedPseudonym).toBase64(),
-        // eslint-disable-next-line camelcase
-        domain_from: domainFrom,
-        // eslint-disable-next-line camelcase
-        domain_to: domainTo,
-        // eslint-disable-next-line camelcase
-        session_from: sessionFrom,
-        // eslint-disable-next-line camelcase
-        session_to: sessionTo,
-      };
-
-      const token = await this.auth.token();
-      const response = await fetch(this.makeUrl(endpoint), {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(request),
-      });
-
-      const data = await this.processResponse<
-        PseudonymizationResponse | LongPseudonymizationResponse
-      >(response);
-
-      if (isLong) {
-        return LongEncryptedPseudonym.deserialize(data.result) as T;
-      }
-      return EncryptedPseudonym.fromBase64(data.result) as T;
-    } catch (error) {
-      if (error instanceof TranscryptorError) {
-        throw error;
-      }
-      throw TranscryptorError.networkError(
-        `Failed to pseudonymize: ${(error as Error).message}`,
-      );
-    }
-  }
-
-  /**
-   * Pseudonymize a batch of encrypted pseudonyms.
-   * Polymorphic: accepts both EncryptedPseudonym[] and LongEncryptedPseudonym[],
-   * automatically routes to the correct endpoint, and returns the same type.
-   */
-  async pseudonymizeBatch<T extends AnyEncryptedPseudonym>(
-    encryptedPseudonyms: T[],
-    domainFrom: PseudonymizationDomain,
-    domainTo: PseudonymizationDomain,
-    sessionFrom: EncryptionContext,
-    sessionTo: EncryptionContext,
-  ): Promise<T[]> {
-    try {
-      // Determine type from first element (all must be same type)
-      const isLong =
-        encryptedPseudonyms.length > 0 &&
-        isLongEncryptedPseudonym(encryptedPseudonyms[0]);
-      const endpoint = isLong
-        ? "/pseudonymize_batch/long_pseudonym"
-        : "/pseudonymize_batch/pseudonym";
-
-      const request:
-        | PseudonymizationBatchRequest
-        | LongPseudonymizationBatchRequest = {
-        encrypted: encryptedPseudonyms.map((p) =>
-          isLong
-            ? (p as LongEncryptedPseudonym).serialize()
-            : (p as EncryptedPseudonym).toBase64(),
-        ),
-        // eslint-disable-next-line camelcase
-        domain_from: domainFrom,
-        // eslint-disable-next-line camelcase
-        domain_to: domainTo,
-        // eslint-disable-next-line camelcase
-        session_from: sessionFrom,
-        // eslint-disable-next-line camelcase
-        session_to: sessionTo,
-      };
-
-      const token = await this.auth.token();
-      const response = await fetch(this.makeUrl(endpoint), {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(request),
-      });
-
-      const data = await this.processResponse<
-        PseudonymizationBatchResponse | LongPseudonymizationBatchResponse
-      >(response);
-
-      if (isLong) {
-        return data.result.map(
-          (p) => LongEncryptedPseudonym.deserialize(p) as T,
-        );
-      }
-      return data.result.map((p) => EncryptedPseudonym.fromBase64(p) as T);
-    } catch (error) {
-      if (error instanceof TranscryptorError) {
-        throw error;
-      }
-      throw TranscryptorError.networkError(
-        `Failed to pseudonymize batch: ${(error as Error).message}`,
-      );
-    }
-  }
-
-  // ===========================================================================
-  // Rekey Methods
-  // ===========================================================================
-
-  /**
-   * Rekey an encrypted attribute.
-   * Polymorphic: accepts both EncryptedAttribute and LongEncryptedAttribute,
-   * automatically routes to the correct endpoint, and returns the same type.
-   */
-  async rekey<T extends AnyEncryptedAttribute>(
-    encryptedAttribute: T,
-    sessionFrom: EncryptionContext,
-    sessionTo: EncryptionContext,
-  ): Promise<T> {
-    try {
-      const isLong = isLongEncryptedAttribute(encryptedAttribute);
-      const endpoint = isLong ? "/rekey/long_attribute" : "/rekey/attribute";
-
-      const request: RekeyRequest | LongRekeyRequest = {
-        encrypted: isLong
-          ? (encryptedAttribute as LongEncryptedAttribute).serialize()
-          : (encryptedAttribute as EncryptedAttribute).toBase64(),
-        // eslint-disable-next-line camelcase
-        session_from: sessionFrom,
-        // eslint-disable-next-line camelcase
-        session_to: sessionTo,
-      };
-
-      const token = await this.auth.token();
-      const response = await fetch(this.makeUrl(endpoint), {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(request),
-      });
-
-      const data = await this.processResponse<
-        RekeyResponse | LongRekeyResponse
-      >(response);
-
-      if (isLong) {
-        return LongEncryptedAttribute.deserialize(data.result) as T;
-      }
-      return EncryptedAttribute.fromBase64(data.result) as T;
-    } catch (error) {
-      if (error instanceof TranscryptorError) {
-        throw error;
-      }
-      throw TranscryptorError.networkError(
-        `Failed to rekey: ${(error as Error).message}`,
-      );
-    }
-  }
-
-  /**
-   * Rekey a batch of encrypted attributes.
-   * Polymorphic: accepts both EncryptedAttribute[] and LongEncryptedAttribute[],
-   * automatically routes to the correct endpoint, and returns the same type.
-   */
-  async rekeyBatch<T extends AnyEncryptedAttribute>(
-    encryptedAttributes: T[],
-    sessionFrom: EncryptionContext,
-    sessionTo: EncryptionContext,
-  ): Promise<T[]> {
-    try {
-      // Determine type from first element (all must be same type)
-      const isLong =
-        encryptedAttributes.length > 0 &&
-        isLongEncryptedAttribute(encryptedAttributes[0]);
-      const endpoint = isLong
-        ? "/rekey_batch/long_attribute"
-        : "/rekey_batch/attribute";
-
-      const request: RekeyBatchRequest | LongRekeyBatchRequest = {
-        encrypted: encryptedAttributes.map((a) =>
-          isLong
-            ? (a as LongEncryptedAttribute).serialize()
-            : (a as EncryptedAttribute).toBase64(),
-        ),
-        // eslint-disable-next-line camelcase
-        session_from: sessionFrom,
-        // eslint-disable-next-line camelcase
-        session_to: sessionTo,
-      };
-
-      const token = await this.auth.token();
-      const response = await fetch(this.makeUrl(endpoint), {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(request),
-      });
-
-      const data = await this.processResponse<
-        RekeyBatchResponse | LongRekeyBatchResponse
-      >(response);
-
-      if (isLong) {
-        return data.result.map(
-          (a) => LongEncryptedAttribute.deserialize(a) as T,
-        );
-      }
-      return data.result.map((a) => EncryptedAttribute.fromBase64(a) as T);
-    } catch (error) {
-      if (error instanceof TranscryptorError) {
-        throw error;
-      }
-      throw TranscryptorError.networkError(
-        `Failed to rekey batch: ${(error as Error).message}`,
-      );
-    }
-  }
-
-  // ===========================================================================
-  // Transcryption Methods
-  // ===========================================================================
-
-  /**
-   * Transcrypt a single encrypted data item.
-   * Polymorphic: accepts EncryptedData, LongEncryptedData, or EncryptedPEPJSONValue,
-   * automatically routes to the correct endpoint, and returns the same type.
-   */
-  async transcrypt<T extends AnyEncryptedData>(
+  async convert<T extends AnyEncrypted>(
+    operation: Operation,
     encrypted: T,
-    domainFrom: PseudonymizationDomain,
-    domainTo: PseudonymizationDomain,
-    sessionFrom: EncryptionContext,
-    sessionTo: EncryptionContext,
-  ): Promise<T> {
-    try {
-      // Determine endpoint and serialize based on data type
-      if (isEncryptedPEPJSONValue(encrypted)) {
-        const request: JsonTranscryptionRequest = {
-          encrypted: JSON.parse(encrypted.toJSON()),
-          // eslint-disable-next-line camelcase
-          domain_from: domainFrom,
-          // eslint-disable-next-line camelcase
-          domain_to: domainTo,
-          // eslint-disable-next-line camelcase
-          session_from: sessionFrom,
-          // eslint-disable-next-line camelcase
-          session_to: sessionTo,
-        };
-
-        const token = await this.auth.token();
-        const response = await fetch(this.makeUrl("/transcrypt/json"), {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(request),
-        });
-
-        const data =
-          await this.processResponse<JsonTranscryptionResponse>(response);
-        return EncryptedPEPJSONValue.fromJSON(JSON.stringify(data.result)) as T;
-      } else if (isLongEncryptedData(encrypted)) {
-        const d = encrypted as LongEncryptedData;
-        const request: LongTranscryptionRequest = {
-          encrypted: [
-            d.encrypted_pseudonym.map((p) => p.serialize()),
-            d.encrypted_attribute.map((a) => a.serialize()),
-          ],
-          // eslint-disable-next-line camelcase
-          domain_from: domainFrom,
-          // eslint-disable-next-line camelcase
-          domain_to: domainTo,
-          // eslint-disable-next-line camelcase
-          session_from: sessionFrom,
-          // eslint-disable-next-line camelcase
-          session_to: sessionTo,
-        };
-
-        const token = await this.auth.token();
-        const response = await fetch(this.makeUrl("/transcrypt/long_record"), {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(request),
-        });
-
-        const data =
-          await this.processResponse<LongTranscryptionResponse>(response);
-        return {
-          // eslint-disable-next-line camelcase
-          encrypted_pseudonym: data.result[0].map((p) =>
-            LongEncryptedPseudonym.deserialize(p),
-          ),
-          // eslint-disable-next-line camelcase
-          encrypted_attribute: data.result[1].map((a) =>
-            LongEncryptedAttribute.deserialize(a),
-          ),
-        } as T;
-      } else {
-        const d = encrypted as EncryptedData;
-        const request: TranscryptionRequest = {
-          encrypted: [
-            d.encrypted_pseudonym.map((p) => p.toBase64()),
-            d.encrypted_attribute.map((a) => a.toBase64()),
-          ],
-          // eslint-disable-next-line camelcase
-          domain_from: domainFrom,
-          // eslint-disable-next-line camelcase
-          domain_to: domainTo,
-          // eslint-disable-next-line camelcase
-          session_from: sessionFrom,
-          // eslint-disable-next-line camelcase
-          session_to: sessionTo,
-        };
-
-        const token = await this.auth.token();
-        const response = await fetch(this.makeUrl("/transcrypt/record"), {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(request),
-        });
-
-        const data =
-          await this.processResponse<TranscryptionResponse>(response);
-        return {
-          // eslint-disable-next-line camelcase
-          encrypted_pseudonym: data.result[0].map((p) =>
-            EncryptedPseudonym.fromBase64(p),
-          ),
-          // eslint-disable-next-line camelcase
-          encrypted_attribute: data.result[1].map((a) =>
-            EncryptedAttribute.fromBase64(a),
-          ),
-        } as T;
-      }
-    } catch (error) {
-      if (error instanceof TranscryptorError) {
-        throw error;
-      }
-      throw TranscryptorError.networkError(
-        `Failed to transcrypt: ${(error as Error).message}`,
-      );
-    }
+    publicKey: PublicKeyOf<T>,
+    conversion: Conversion,
+  ): Promise<{ result: T; publicKey: PublicKeyOf<T> }> {
+    const codec = codecOf(encrypted);
+    const request: SingleRequest = {
+      encrypted: codec.encode(encrypted),
+      // eslint-disable-next-line camelcase
+      public_key: publicKey,
+      ...conversion,
+    };
+    const response = await this.post<SingleResponse>(
+      `/${operation}/${codec.path}`,
+      request,
+    );
+    return {
+      result: codec.decode(response.result) as T,
+      publicKey: response.public_key as PublicKeyOf<T>,
+    };
   }
 
   /**
-   * Transcrypt a batch of encrypted data items.
-   * Polymorphic: accepts EncryptedData[], LongEncryptedData[], or EncryptedPEPJSONValue[],
-   * automatically routes to the correct endpoint, and returns the same type.
+   * Have the transcryptor convert a batch of items, which all have to be of the same type.
+   * Watch out: the order of the result is different, to break linkability.
    */
-  async transcryptBatch<T extends AnyEncryptedData>(
-    encrypted: T[],
-    domainFrom: PseudonymizationDomain,
-    domainTo: PseudonymizationDomain,
-    sessionFrom: EncryptionContext,
-    sessionTo: EncryptionContext,
-  ): Promise<T[]> {
+  async convertBatch<T extends AnyEncrypted>(
+    operation: Operation,
+    batch: EncryptedBatch<T>,
+    conversion: Conversion,
+  ): Promise<EncryptedBatch<T>> {
+    if (batch.items.length === 0) {
+      return batch;
+    }
+    const codec = codecOf(batch.items[0]);
+    const request: BatchRequest = {
+      encrypted: {
+        items: batch.items.map(codec.encode),
+        // eslint-disable-next-line camelcase
+        public_key: batch.publicKey,
+      },
+      ...conversion,
+    };
+    const { result } = await this.post<BatchResponse>(
+      `/${operation}_batch/${codec.path}`,
+      request,
+    );
+    return {
+      items: result.items.map(codec.decode) as T[],
+      publicKey: result.public_key as PublicKeyOf<T>,
+    };
+  }
+
+  private async post<T>(path: string, request: unknown): Promise<T> {
     try {
-      if (encrypted.length === 0) {
-        return [];
-      }
-
-      // Determine endpoint and serialize based on first item's type
-      if (isEncryptedPEPJSONValue(encrypted[0])) {
-        const request: JsonTranscryptionBatchRequest = {
-          encrypted: (encrypted as EncryptedPEPJSONValue[]).map((e) =>
-            JSON.parse(e.toJSON()),
-          ),
-          // eslint-disable-next-line camelcase
-          domain_from: domainFrom,
-          // eslint-disable-next-line camelcase
-          domain_to: domainTo,
-          // eslint-disable-next-line camelcase
-          session_from: sessionFrom,
-          // eslint-disable-next-line camelcase
-          session_to: sessionTo,
-        };
-
-        const token = await this.auth.token();
-        const response = await fetch(this.makeUrl("/transcrypt_batch/json"), {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(request),
-        });
-
-        const data =
-          await this.processResponse<JsonTranscryptionBatchResponse>(response);
-        return data.result.map(
-          (e) => EncryptedPEPJSONValue.fromJSON(JSON.stringify(e)) as T,
-        );
-      } else if (isLongEncryptedData(encrypted[0])) {
-        const request: LongTranscryptionBatchRequest = {
-          encrypted: (encrypted as LongEncryptedData[]).map((e) => [
-            e.encrypted_pseudonym.map((p) => p.serialize()),
-            e.encrypted_attribute.map((a) => a.serialize()),
-          ]),
-          // eslint-disable-next-line camelcase
-          domain_from: domainFrom,
-          // eslint-disable-next-line camelcase
-          domain_to: domainTo,
-          // eslint-disable-next-line camelcase
-          session_from: sessionFrom,
-          // eslint-disable-next-line camelcase
-          session_to: sessionTo,
-        };
-
-        const token = await this.auth.token();
-        const response = await fetch(
-          this.makeUrl("/transcrypt_batch/long_record"),
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${token}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify(request),
-          },
-        );
-
-        const data =
-          await this.processResponse<LongTranscryptionBatchResponse>(response);
-        return data.result.map(
-          (e) =>
-            ({
-              // eslint-disable-next-line camelcase
-              encrypted_pseudonym: e[0].map((p) =>
-                LongEncryptedPseudonym.deserialize(p),
-              ),
-              // eslint-disable-next-line camelcase
-              encrypted_attribute: e[1].map((a) =>
-                LongEncryptedAttribute.deserialize(a),
-              ),
-            }) as T,
-        );
-      } else {
-        const request: TranscryptionBatchRequest = {
-          encrypted: (encrypted as EncryptedData[]).map((e) => [
-            e.encrypted_pseudonym.map((p) => p.toBase64()),
-            e.encrypted_attribute.map((a) => a.toBase64()),
-          ]),
-          // eslint-disable-next-line camelcase
-          domain_from: domainFrom,
-          // eslint-disable-next-line camelcase
-          domain_to: domainTo,
-          // eslint-disable-next-line camelcase
-          session_from: sessionFrom,
-          // eslint-disable-next-line camelcase
-          session_to: sessionTo,
-        };
-
-        const token = await this.auth.token();
-        const response = await fetch(this.makeUrl("/transcrypt_batch/record"), {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(request),
-        });
-
-        const data =
-          await this.processResponse<TranscryptionBatchResponse>(response);
-        return data.result.map(
-          (e) =>
-            ({
-              // eslint-disable-next-line camelcase
-              encrypted_pseudonym: e[0].map((p) =>
-                EncryptedPseudonym.fromBase64(p),
-              ),
-              // eslint-disable-next-line camelcase
-              encrypted_attribute: e[1].map((a) =>
-                EncryptedAttribute.fromBase64(a),
-              ),
-            }) as T,
-        );
-      }
+      const token = await this.auth.token();
+      const response = await fetch(this.makeUrl(path), {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(request),
+      });
+      return await this.processResponse<T>(response);
     } catch (error) {
       if (error instanceof TranscryptorError) {
         throw error;
       }
       throw TranscryptorError.networkError(
-        `Failed to transcrypt batch: ${(error as Error).message}`,
+        `Request to ${path} failed: ${(error as Error).message}`,
       );
     }
   }
-
-  // ===========================================================================
-  // Getter Methods
-  // ===========================================================================
 
   /**
    * Get the system ID
@@ -1127,7 +645,13 @@ export class TranscryptorClient {
    * Get the key share
    */
   getKeyShares(): SessionKeyShares | null {
-    return this.keyShares;
+    if (!this.keyShares) {
+      return null;
+    }
+    return new SessionKeyShares(
+      PseudonymSessionKeyShare.fromHex(this.keyShares.pseudonym),
+      AttributeSessionKeyShare.fromHex(this.keyShares.attribute),
+    );
   }
 
   /**
