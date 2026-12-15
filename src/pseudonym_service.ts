@@ -1,8 +1,5 @@
 import {
   Attribute,
-  BlindedAttributeGlobalSecretKey,
-  BlindedGlobalSecretKeys,
-  BlindedPseudonymGlobalSecretKey,
   Client as PEPClient,
   EncryptedAttribute,
   EncryptedPseudonym,
@@ -17,9 +14,9 @@ import {
   SessionKeyShares,
 } from "@nolai/libpep-wasm";
 
-import { Codec, codecOf, pepJson } from "./codec.js";
+import { codecOf, pepJson } from "./codec.js";
+import { blindedGlobalKeys, SessionSecrets } from "./json_decryptor.js";
 import {
-  AnyEncrypted,
   PseudonymizationDomain,
   AnyEncryptedPseudonym,
   AnyEncryptedAttribute,
@@ -302,17 +299,11 @@ export class PseudonymService {
       }
     }
 
-    const bgk = new BlindedGlobalSecretKeys(
-      BlindedPseudonymGlobalSecretKey.fromHex(
-        this.config.blinded_global_keys.pseudonym,
-      ),
-      BlindedAttributeGlobalSecretKey.fromHex(
-        this.config.blinded_global_keys.attribute,
-      ),
-    );
-
     // Initialize the PEP crypto client
-    this.pepCryptoClient = new PEPClient(bgk, sks);
+    this.pepCryptoClient = new PEPClient(
+      blindedGlobalKeys(this.config.blinded_global_keys),
+      sks,
+    );
   }
 
   /**
@@ -478,7 +469,7 @@ export class PseudonymService {
     const codec = codecOf(encrypted.items[0]);
     const result = await this.convertBatch(
       "pseudonymize",
-      codec,
+      codec.path,
       {
         items: encrypted.items.map(codec.encode),
         // eslint-disable-next-line camelcase
@@ -488,7 +479,10 @@ export class PseudonymService {
       domainFrom,
       domainTo,
     );
-    return result as EncryptedBatch<T>;
+    return {
+      items: result.items.map(codec.decode) as T[],
+      publicKey: result.public_key as PublicKeyOf<T>,
+    };
   }
 
   /**
@@ -529,7 +523,7 @@ export class PseudonymService {
     const codec = codecOf(encrypted.items[0]);
     const result = await this.convertBatch(
       "rekey",
-      codec,
+      codec.path,
       {
         items: encrypted.items.map(codec.encode),
         // eslint-disable-next-line camelcase
@@ -537,7 +531,10 @@ export class PseudonymService {
       },
       sessionsFrom,
     );
-    return result as EncryptedBatch<T>;
+    return {
+      items: result.items.map(codec.decode) as T[],
+      publicKey: result.public_key as PublicKeyOf<T>,
+    };
   }
 
   /**
@@ -584,7 +581,7 @@ export class PseudonymService {
     const codec = codecOf(encrypted.items[0]);
     const result = await this.convertBatch(
       "transcrypt",
-      codec,
+      codec.path,
       {
         items: encrypted.items.map(codec.encode),
         // eslint-disable-next-line camelcase
@@ -594,41 +591,44 @@ export class PseudonymService {
       domainFrom,
       domainTo,
     );
-    return result as EncryptedBatch<T>;
+    return {
+      items: result.items.map(codec.decode) as T[],
+      publicKey: result.public_key as PublicKeyOf<T>,
+    };
   }
 
   /**
-   * Like transcryptBatch, for a batch of JSON values that is in JSON itself, as it was received. Faster
-   * than decoding it first, as it only has to be decoded at the end.
+   * Like transcryptBatch, for a batch of JSON values that is in JSON itself, as it arrived from a
+   * server. The result is in JSON as well. Decode and decrypt it with a JsonDecryptor, which can be
+   * done in a Web Worker.
    */
   public async transcryptJsonBatch(
     encrypted: EncryptedBatchJson,
     sessionsFrom: EncryptionContexts,
     domainFrom: PseudonymizationDomain,
     domainTo: PseudonymizationDomain,
-  ): Promise<EncryptedBatch<EncryptedPepJsonValue>> {
-    const result = await this.convertBatch(
+  ): Promise<EncryptedBatchJson> {
+    return this.convertBatch(
       "transcrypt",
-      pepJson,
+      pepJson.path,
       encrypted,
       sessionsFrom,
       domainFrom,
       domainTo,
     );
-    return result as EncryptedBatch<EncryptedPepJsonValue>;
   }
 
   /**
-   * Pass a batch in JSON through all transcryptors, and decode the result.
+   * Pass a batch in JSON through all transcryptors.
    */
   private async convertBatch(
     operation: Operation,
-    codec: Codec,
+    type: string,
     encrypted: EncryptedBatchJson,
     sessionsFrom: EncryptionContexts,
     domainFrom?: PseudonymizationDomain,
     domainTo?: PseudonymizationDomain,
-  ): Promise<EncryptedBatch<AnyEncrypted>> {
+  ): Promise<EncryptedBatchJson> {
     let batch = encrypted;
     if (batch.items.length > 0) {
       await this.throughTranscryptors(
@@ -636,7 +636,7 @@ export class PseudonymService {
         async (transcryptor, conversion) => {
           batch = await transcryptor.convertBatch(
             operation,
-            codec.path,
+            type,
             batch,
             conversion,
           );
@@ -645,9 +645,27 @@ export class PseudonymService {
         domainTo,
       );
     }
+    return batch;
+  }
+
+  /**
+   * What is needed to decrypt data of the current session elsewhere, such as in a Web Worker. Get it
+   * right after transcrypting the data, as a session can be replaced by a new one later.
+   * This is secret: do not store it or send it to a server.
+   */
+  public getSessionSecrets(): SessionSecrets {
     return {
-      items: batch.items.map(codec.decode),
-      publicKey: batch.public_key as PublicKeyOf<AnyEncrypted>,
+      blindedGlobalKeys: { ...this.config.blinded_global_keys },
+      keyShares: this.transcryptors.map((transcryptor) => {
+        const shares = transcryptor.getKeyShares();
+        if (!shares) {
+          throw PseudonymServiceError.uninitializedTranscryptor();
+        }
+        return {
+          pseudonym: shares.pseudonym.toHex(),
+          attribute: shares.attribute.toHex(),
+        };
+      }),
     };
   }
 

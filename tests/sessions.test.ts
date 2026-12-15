@@ -1,5 +1,6 @@
 import {
   EncryptedData,
+  JsonDecryptor,
   LongEncryptedData,
   PAASConfig,
   PseudonymService,
@@ -18,6 +19,9 @@ import { http, HttpResponse } from "msw";
 
 const SHARE =
   "5f5289d6909083257b9372c362a1905a0f0370181c5b75af812815513edcda0a";
+const OTHER_SHARE =
+  "5f5289d6909083257b9372c362a1905a0f0370181c5b75af812815513edcda09";
+let share = SHARE;
 const KEY = "6cc6d8c611e2ce3ab06c2328954726d50505419d92160bb21e128fd49397940d";
 const systems = ["t1", "t2"];
 const config: PAASConfig = {
@@ -60,7 +64,7 @@ const server = setupServer(
         // eslint-disable-next-line camelcase
         session_id: current.get(id),
         // eslint-disable-next-line camelcase
-        session_key_shares: { pseudonym: SHARE, attribute: SHARE },
+        session_key_shares: { pseudonym: share, attribute: share },
       });
     }),
     http.post(`http://${id}.example/:operation/:type`, async (info) => {
@@ -119,6 +123,27 @@ describe("Sessions and types", () => {
     expect(calls.length).toBe(2);
   });
 
+  test("Session secrets are those of the new session after a renewal", async () => {
+    const service = await newService();
+    const before = service.getSessionSecrets();
+    // Plain data, as it has to be for a Web Worker
+    expect(JSON.parse(JSON.stringify(before))).toEqual(before);
+
+    share = OTHER_SHARE;
+    await service.refreshSession(0);
+    share = SHARE;
+    const after = service.getSessionSecrets();
+    expect(after).not.toEqual(before);
+
+    const value = PepJsonValue.fromValue({ text: "secret" });
+    const [batch] = await service.encryptBatch([value]);
+    const items = [JSON.parse(batch.items[0].toJSON())];
+    expect(new JsonDecryptor(after).decrypt(items)).toEqual([
+      { text: "secret" },
+    ]);
+    expect(() => new JsonDecryptor(before).decrypt(items)).toThrow();
+  });
+
   test("Batches contain their public key", async () => {
     const service = await newService();
     const keys = service.getPublicKeys();
@@ -139,9 +164,9 @@ describe("Sessions and types", () => {
       "a",
       "b",
     );
-    expect(fromJson.publicKey).toEqual(keys);
-    const [value] = service.decryptBatch(fromJson.items);
-    expect(Object.fromEntries(value.toJson())).toEqual({ n: 1 });
+    expect(fromJson.public_key).toEqual(keys);
+    const decryptor = new JsonDecryptor(service.getSessionSecrets());
+    expect(decryptor.decrypt(fromJson.items)).toEqual([{ n: 1 }]);
 
     const pseudonyms = [Pseudonym.random(), Pseudonym.random()];
     const [encrypted] = await service.encryptBatch(pseudonyms);

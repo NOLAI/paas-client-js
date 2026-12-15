@@ -5,6 +5,7 @@ export {
   SystemSessionKeyShares,
   PseudonymServiceDump,
 } from "./pseudonym_service.js";
+export { JsonDecryptor, type SessionSecrets } from "./json_decryptor.js";
 export {
   CallbackAuth,
   BearerTokenAuth,

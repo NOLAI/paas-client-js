@@ -56,7 +56,17 @@ const received = await service.transcryptBatch(
 );
 const decrypted = service.decryptBatch(received.items);
 
-// If the batch arrived as JSON, do not decode it first: transcryptJsonBatch takes it as it is.
+// If the batch arrived as JSON, it does not have to be decoded first. This is faster, and the
+// decryption can be done in a Web Worker: JsonDecryptor only needs plain data.
+const json = await service.transcryptJsonBatch(
+  batchJson,
+  sessions,
+  "domain1",
+  "domain2",
+);
+const objects = new JsonDecryptor(service.getSessionSecrets()).decrypt(
+  json.items,
+);
 
 // For a single item, send the public key along separately.
 const [encrypted, contexts, publicKey] = await service.encrypt(pseudonym);
