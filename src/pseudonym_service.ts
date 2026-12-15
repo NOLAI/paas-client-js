@@ -17,18 +17,22 @@ import {
   SessionKeyShares,
 } from "@nolai/libpep-wasm";
 
+import { Codec, codecOf, pepJson } from "./codec.js";
 import {
+  AnyEncrypted,
   PseudonymizationDomain,
   AnyEncryptedPseudonym,
   AnyEncryptedAttribute,
   AnyEncryptedData,
   Conversion,
   EncryptedBatch,
+  EncryptedBatchJson,
   PublicKey,
   PublicKeyOf,
   PublicKeys,
 } from "./messages.js";
 import {
+  Operation,
   TranscryptorClient,
   TranscryptorError,
   TranscryptorErrorType,
@@ -468,20 +472,23 @@ export class PseudonymService {
     domainFrom: PseudonymizationDomain,
     domainTo: PseudonymizationDomain,
   ): Promise<EncryptedBatch<T>> {
-    let batch = encrypted;
-    await this.throughTranscryptors(
-      sessionsFrom,
-      async (transcryptor, conversion) => {
-        batch = await transcryptor.convertBatch(
-          "pseudonymize",
-          batch,
-          conversion,
-        );
+    if (encrypted.items.length === 0) {
+      return encrypted;
+    }
+    const codec = codecOf(encrypted.items[0]);
+    const result = await this.convertBatch(
+      "pseudonymize",
+      codec,
+      {
+        items: encrypted.items.map(codec.encode),
+        // eslint-disable-next-line camelcase
+        public_key: encrypted.publicKey,
       },
+      sessionsFrom,
       domainFrom,
       domainTo,
     );
-    return batch;
+    return result as EncryptedBatch<T>;
   }
 
   /**
@@ -516,14 +523,21 @@ export class PseudonymService {
     encrypted: EncryptedBatch<T>,
     sessionsFrom: EncryptionContexts,
   ): Promise<EncryptedBatch<T>> {
-    let batch = encrypted;
-    await this.throughTranscryptors(
-      sessionsFrom,
-      async (transcryptor, conversion) => {
-        batch = await transcryptor.convertBatch("rekey", batch, conversion);
+    if (encrypted.items.length === 0) {
+      return encrypted;
+    }
+    const codec = codecOf(encrypted.items[0]);
+    const result = await this.convertBatch(
+      "rekey",
+      codec,
+      {
+        items: encrypted.items.map(codec.encode),
+        // eslint-disable-next-line camelcase
+        public_key: encrypted.publicKey,
       },
+      sessionsFrom,
     );
-    return batch;
+    return result as EncryptedBatch<T>;
   }
 
   /**
@@ -564,20 +578,77 @@ export class PseudonymService {
     domainFrom: PseudonymizationDomain,
     domainTo: PseudonymizationDomain,
   ): Promise<EncryptedBatch<T>> {
-    let batch = encrypted;
-    await this.throughTranscryptors(
-      sessionsFrom,
-      async (transcryptor, conversion) => {
-        batch = await transcryptor.convertBatch(
-          "transcrypt",
-          batch,
-          conversion,
-        );
+    if (encrypted.items.length === 0) {
+      return encrypted;
+    }
+    const codec = codecOf(encrypted.items[0]);
+    const result = await this.convertBatch(
+      "transcrypt",
+      codec,
+      {
+        items: encrypted.items.map(codec.encode),
+        // eslint-disable-next-line camelcase
+        public_key: encrypted.publicKey,
       },
+      sessionsFrom,
       domainFrom,
       domainTo,
     );
-    return batch;
+    return result as EncryptedBatch<T>;
+  }
+
+  /**
+   * Like transcryptBatch, for a batch of JSON values that is in JSON itself, as it was received. Faster
+   * than decoding it first, as it only has to be decoded at the end.
+   */
+  public async transcryptJsonBatch(
+    encrypted: EncryptedBatchJson,
+    sessionsFrom: EncryptionContexts,
+    domainFrom: PseudonymizationDomain,
+    domainTo: PseudonymizationDomain,
+  ): Promise<EncryptedBatch<EncryptedPepJsonValue>> {
+    const result = await this.convertBatch(
+      "transcrypt",
+      pepJson,
+      encrypted,
+      sessionsFrom,
+      domainFrom,
+      domainTo,
+    );
+    return result as EncryptedBatch<EncryptedPepJsonValue>;
+  }
+
+  /**
+   * Pass a batch in JSON through all transcryptors, and decode the result.
+   */
+  private async convertBatch(
+    operation: Operation,
+    codec: Codec,
+    encrypted: EncryptedBatchJson,
+    sessionsFrom: EncryptionContexts,
+    domainFrom?: PseudonymizationDomain,
+    domainTo?: PseudonymizationDomain,
+  ): Promise<EncryptedBatch<AnyEncrypted>> {
+    let batch = encrypted;
+    if (batch.items.length > 0) {
+      await this.throughTranscryptors(
+        sessionsFrom,
+        async (transcryptor, conversion) => {
+          batch = await transcryptor.convertBatch(
+            operation,
+            codec.path,
+            batch,
+            conversion,
+          );
+        },
+        domainFrom,
+        domainTo,
+      );
+    }
+    return {
+      items: batch.items.map(codec.decode),
+      publicKey: batch.public_key as PublicKeyOf<AnyEncrypted>,
+    };
   }
 
   /**

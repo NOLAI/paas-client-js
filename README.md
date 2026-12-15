@@ -56,6 +56,8 @@ const received = await service.transcryptBatch(
 );
 const decrypted = service.decryptBatch(received.items);
 
+// If the batch arrived as JSON, do not decode it first: transcryptJsonBatch takes it as it is.
+
 // For a single item, send the public key along separately.
 const [encrypted, contexts, publicKey] = await service.encrypt(pseudonym);
 const result = await service.pseudonymize(

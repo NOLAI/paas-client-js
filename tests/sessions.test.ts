@@ -131,6 +131,18 @@ describe("Sessions and types", () => {
     expect(calls[0].body.encrypted.public_key).toEqual(keys);
     expect(result.publicKey).toEqual(keys);
 
+    // The same batch as it arrives from a server
+    const received = JSON.parse(JSON.stringify(calls[0].body.encrypted));
+    const fromJson = await service.transcryptJsonBatch(
+      received,
+      sessions,
+      "a",
+      "b",
+    );
+    expect(fromJson.publicKey).toEqual(keys);
+    const [value] = service.decryptBatch(fromJson.items);
+    expect(Object.fromEntries(value.toJson())).toEqual({ n: 1 });
+
     const pseudonyms = [Pseudonym.random(), Pseudonym.random()];
     const [encrypted] = await service.encryptBatch(pseudonyms);
     expect(encrypted.publicKey).toBe(keys.pseudonym);

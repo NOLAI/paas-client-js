@@ -54,7 +54,7 @@ const longAttribute: Codec = {
   decode: (json) => LongEncryptedAttribute.deserialize(json as string),
 };
 
-const pepJson: Codec = {
+export const pepJson: Codec = {
   path: "json",
   encode: (item) => JSON.parse((item as EncryptedPepJsonValue).toJSON()),
   decode: (json) => EncryptedPepJsonValue.fromJSON(JSON.stringify(json)),

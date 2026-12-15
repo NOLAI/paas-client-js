@@ -10,7 +10,7 @@ import {
   BatchRequest,
   BatchResponse,
   Conversion,
-  EncryptedBatch,
+  EncryptedBatchJson,
   EndSessionRequest,
   PublicKeyOf,
   SessionResponse,
@@ -575,34 +575,23 @@ export class TranscryptorClient {
   }
 
   /**
-   * Have the transcryptor convert a batch of items, which all have to be of the same type.
+   * Have the transcryptor convert a batch of items, which all have to be of type `type` (the last part
+   * of the path, such as "json"). The batch stays in JSON, so that it can be passed on to the next
+   * transcryptor without decoding it.
    * Watch out: the order of the result is different, to break linkability.
    */
-  async convertBatch<T extends AnyEncrypted>(
+  async convertBatch(
     operation: Operation,
-    batch: EncryptedBatch<T>,
+    type: string,
+    batch: EncryptedBatchJson,
     conversion: Conversion,
-  ): Promise<EncryptedBatch<T>> {
-    if (batch.items.length === 0) {
-      return batch;
-    }
-    const codec = codecOf(batch.items[0]);
-    const request: BatchRequest = {
-      encrypted: {
-        items: batch.items.map(codec.encode),
-        // eslint-disable-next-line camelcase
-        public_key: batch.publicKey,
-      },
-      ...conversion,
-    };
-    const { result } = await this.post<BatchResponse>(
-      `/${operation}_batch/${codec.path}`,
+  ): Promise<EncryptedBatchJson> {
+    const request: BatchRequest = { encrypted: batch, ...conversion };
+    const response = await this.post<BatchResponse>(
+      `/${operation}_batch/${type}`,
       request,
     );
-    return {
-      items: result.items.map(codec.decode) as T[],
-      publicKey: result.public_key as PublicKeyOf<T>,
-    };
+    return response.result;
   }
 
   private async post<T>(path: string, request: unknown): Promise<T> {
