@@ -3,18 +3,12 @@ import {
   EncryptedAttribute,
   LongEncryptedPseudonym,
   LongEncryptedAttribute,
-  EncryptedPEPJSONValue,
+  EncryptedPepJsonValue,
 } from "@nolai/libpep-wasm";
 
 // =============================================================================
 // Data Types (matching libpep Rust types)
 // =============================================================================
-
-/**
- * Encrypted data pair containing pseudonyms and attributes.
- * This is how EncryptedData serializes in JSON.
- */
-export type EncryptedDataJson = [string[], string[]];
 
 /**
  * Pseudonymization domain type
@@ -68,259 +62,83 @@ export interface EndSessionRequest {
 }
 
 // =============================================================================
-// Pseudonymization Request/Response Types
+// Public keys
 // =============================================================================
 
 /**
- * Request to pseudonymize a single encrypted pseudonym (Normal variant)
+ * The public key that a pseudonym or an attribute is encrypted under, in hex.
  */
-export interface PseudonymizationRequest {
-  encrypted: string; // base64-encoded EncryptedPseudonym
-  domain_from: string;
-  domain_to: string;
-  session_from: string;
-  session_to: string;
+export type PublicKey = string;
+
+/**
+ * The public keys of a session. Records and JSON values are encrypted under both.
+ */
+export interface PublicKeys {
+  pseudonym: PublicKey;
+  attribute: PublicKey;
 }
 
 /**
- * Response from pseudonymizing an encrypted pseudonym (Normal variant)
+ * What data of type T is encrypted under.
  */
-export interface PseudonymizationResponse {
-  result: string; // base64-encoded EncryptedPseudonym
-}
+export type PublicKeyOf<T> = T extends
+  EncryptedPepJsonValue | EncryptedData | LongEncryptedData
+  ? PublicKeys
+  : PublicKey;
 
 /**
- * Request to pseudonymize a single long encrypted pseudonym
+ * Encrypted items with the public key they are encrypted under. Transcryptors need that key, and
+ * return the batch with the key for the result.
  */
-export interface LongPseudonymizationRequest {
-  encrypted: string; // pipe-delimited base64 LongEncryptedPseudonym
-  domain_from: string;
-  domain_to: string;
-  session_from: string;
-  session_to: string;
-}
-
-/**
- * Response from pseudonymizing a long encrypted pseudonym
- */
-export interface LongPseudonymizationResponse {
-  result: string; // pipe-delimited base64 LongEncryptedPseudonym
-}
-
-/**
- * Request to pseudonymize a batch of encrypted pseudonyms (Normal variant)
- */
-export interface PseudonymizationBatchRequest {
-  encrypted: string[]; // base64-encoded EncryptedPseudonyms
-  domain_from: string;
-  domain_to: string;
-  session_from: string;
-  session_to: string;
-}
-
-/**
- * Response from pseudonymizing a batch of encrypted pseudonyms (Normal variant)
- */
-export interface PseudonymizationBatchResponse {
-  result: string[]; // base64-encoded EncryptedPseudonyms
-}
-
-/**
- * Request to pseudonymize a batch of long encrypted pseudonyms
- */
-export interface LongPseudonymizationBatchRequest {
-  encrypted: string[]; // pipe-delimited base64 LongEncryptedPseudonyms
-  domain_from: string;
-  domain_to: string;
-  session_from: string;
-  session_to: string;
-}
-
-/**
- * Response from pseudonymizing a batch of long encrypted pseudonyms
- */
-export interface LongPseudonymizationBatchResponse {
-  result: string[]; // pipe-delimited base64 LongEncryptedPseudonyms
+export interface EncryptedBatch<T> {
+  items: T[];
+  publicKey: PublicKeyOf<T>;
 }
 
 // =============================================================================
-// Rekey Request/Response Types
+// Transcryption requests and responses
 // =============================================================================
 
 /**
- * Request to rekey an encrypted attribute (Normal variant)
+ * The sessions and, unless for rekeying, the domains to convert between.
  */
-export interface RekeyRequest {
-  encrypted: string; // base64-encoded EncryptedAttribute
+export interface Conversion {
+  domain_from?: PseudonymizationDomain;
+  domain_to?: PseudonymizationDomain;
   session_from: string;
   session_to: string;
 }
 
 /**
- * Response from rekeying an encrypted attribute (Normal variant)
+ * Request to convert a single item.
  */
-export interface RekeyResponse {
-  result: string; // base64-encoded EncryptedAttribute
+export interface SingleRequest extends Conversion {
+  encrypted: unknown;
+  public_key: PublicKey | PublicKeys;
+}
+
+export interface SingleResponse {
+  result: unknown;
+  public_key: PublicKey | PublicKeys;
 }
 
 /**
- * Request to rekey a long encrypted attribute
+ * An EncryptedBatch in JSON.
  */
-export interface LongRekeyRequest {
-  encrypted: string; // pipe-delimited base64 LongEncryptedAttribute
-  session_from: string;
-  session_to: string;
+export interface EncryptedBatchJson {
+  items: unknown[];
+  public_key: PublicKey | PublicKeys;
 }
 
 /**
- * Response from rekeying a long encrypted attribute
+ * Request to convert a batch.
  */
-export interface LongRekeyResponse {
-  result: string; // pipe-delimited base64 LongEncryptedAttribute
+export interface BatchRequest extends Conversion {
+  encrypted: EncryptedBatchJson;
 }
 
-/**
- * Request to rekey a batch of encrypted attributes (Normal variant)
- */
-export interface RekeyBatchRequest {
-  encrypted: string[]; // base64-encoded EncryptedAttributes
-  session_from: string;
-  session_to: string;
-}
-
-/**
- * Response from rekeying a batch of encrypted attributes (Normal variant)
- */
-export interface RekeyBatchResponse {
-  result: string[]; // base64-encoded EncryptedAttributes
-}
-
-/**
- * Request to rekey a batch of long encrypted attributes
- */
-export interface LongRekeyBatchRequest {
-  encrypted: string[]; // pipe-delimited base64 LongEncryptedAttributes
-  session_from: string;
-  session_to: string;
-}
-
-/**
- * Response from rekeying a batch of long encrypted attributes
- */
-export interface LongRekeyBatchResponse {
-  result: string[]; // pipe-delimited base64 LongEncryptedAttributes
-}
-
-// =============================================================================
-// Transcryption Request/Response Types
-// =============================================================================
-
-/**
- * Request to transcrypt encrypted data (Normal variant)
- */
-export interface TranscryptionRequest {
-  encrypted: EncryptedDataJson; // [pseudonyms[], attributes[]]
-  domain_from: string;
-  domain_to: string;
-  session_from: string;
-  session_to: string;
-}
-
-/**
- * Response from transcrypting encrypted data (Normal variant)
- */
-export interface TranscryptionResponse {
-  result: EncryptedDataJson; // [pseudonyms[], attributes[]]
-}
-
-/**
- * Request to transcrypt long encrypted data
- */
-export interface LongTranscryptionRequest {
-  encrypted: EncryptedDataJson; // [long_pseudonyms[], long_attributes[]]
-  domain_from: string;
-  domain_to: string;
-  session_from: string;
-  session_to: string;
-}
-
-/**
- * Response from transcrypting long encrypted data
- */
-export interface LongTranscryptionResponse {
-  result: EncryptedDataJson; // [long_pseudonyms[], long_attributes[]]
-}
-
-/**
- * Request to transcrypt a batch of encrypted data (Normal variant)
- */
-export interface TranscryptionBatchRequest {
-  encrypted: EncryptedDataJson[]; // Array of [pseudonyms[], attributes[]]
-  domain_from: string;
-  domain_to: string;
-  session_from: string;
-  session_to: string;
-}
-
-/**
- * Response from transcrypting a batch of encrypted data (Normal variant)
- */
-export interface TranscryptionBatchResponse {
-  result: EncryptedDataJson[]; // Array of [pseudonyms[], attributes[]]
-}
-
-/**
- * Request to transcrypt a batch of long encrypted data
- */
-export interface LongTranscryptionBatchRequest {
-  encrypted: EncryptedDataJson[]; // Array of [long_pseudonyms[], long_attributes[]]
-  domain_from: string;
-  domain_to: string;
-  session_from: string;
-  session_to: string;
-}
-
-/**
- * Response from transcrypting a batch of long encrypted data
- */
-export interface LongTranscryptionBatchResponse {
-  result: EncryptedDataJson[]; // Array of [long_pseudonyms[], long_attributes[]]
-}
-
-/**
- * Request to transcrypt JSON encrypted data
- */
-export interface JsonTranscryptionRequest {
-  encrypted: unknown; // EncryptedPEPJSONValue as JSON object
-  domain_from: string;
-  domain_to: string;
-  session_from: string;
-  session_to: string;
-}
-
-/**
- * Response from transcrypting JSON encrypted data
- */
-export interface JsonTranscryptionResponse {
-  result: unknown; // EncryptedPEPJSONValue as JSON object
-}
-
-/**
- * Request to transcrypt a batch of JSON encrypted data
- */
-export interface JsonTranscryptionBatchRequest {
-  encrypted: unknown[]; // EncryptedPEPJSONValues as JSON objects
-  domain_from: string;
-  domain_to: string;
-  session_from: string;
-  session_to: string;
-}
-
-/**
- * Response from transcrypting a batch of JSON encrypted data
- */
-export interface JsonTranscryptionBatchResponse {
-  result: unknown[]; // EncryptedPEPJSONValues as JSON objects
+export interface BatchResponse {
+  result: EncryptedBatchJson;
 }
 
 // =============================================================================
@@ -361,9 +179,13 @@ export type AnyEncryptedAttribute = EncryptedAttribute | LongEncryptedAttribute;
  * Union type for all data types that can be used with transcrypt
  */
 export type AnyEncryptedData =
-  | EncryptedData
-  | LongEncryptedData
-  | EncryptedPEPJSONValue;
+  EncryptedData | LongEncryptedData | EncryptedPepJsonValue;
+
+/**
+ * Everything that can be encrypted and converted
+ */
+export type AnyEncrypted =
+  AnyEncryptedPseudonym | AnyEncryptedAttribute | AnyEncryptedData;
 
 // =============================================================================
 // Type guards for detecting data types
@@ -388,11 +210,11 @@ export function isLongEncryptedAttribute(
 }
 
 /**
- * Check if data is EncryptedPEPJSONValue
+ * Check if data is EncryptedPepJsonValue
  */
-export function isEncryptedPEPJSONValue(
+export function isEncryptedPepJsonValue(
   data: AnyEncryptedData,
-): data is EncryptedPEPJSONValue {
+): data is EncryptedPepJsonValue {
   return "structure" in data && typeof data.structure === "function";
 }
 
@@ -402,7 +224,7 @@ export function isEncryptedPEPJSONValue(
 export function isLongEncryptedData(
   data: AnyEncryptedData,
 ): data is LongEncryptedData {
-  if (isEncryptedPEPJSONValue(data)) return false;
+  if (isEncryptedPepJsonValue(data)) return false;
   const d = data as EncryptedData | LongEncryptedData;
   return (
     d.encrypted_pseudonym.length > 0 &&

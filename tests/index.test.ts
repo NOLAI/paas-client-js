@@ -10,7 +10,7 @@ import {
 import {
   AttributeGlobalPublicKey,
   BlindedAttributeGlobalSecretKey,
-  BlindedGlobalKeys,
+  BlindedGlobalSecretKeys,
   BlindedPseudonymGlobalSecretKey,
   EncryptedPseudonym,
   GlobalPublicKeys,
@@ -116,6 +116,7 @@ server.use(
       expect(body).toHaveProperty("encrypted");
       expect(body).toHaveProperty("domain_from", "domain1");
       expect(body).toHaveProperty("domain_to", "domain2");
+      expect(body).toHaveProperty("public_key", "key_0");
       expect(body).toHaveProperty("session_from", "session_1");
       expect(body).toHaveProperty("session_to", "test_session_1");
 
@@ -123,6 +124,8 @@ server.use(
         JSON.stringify({
           result:
             "gqmiHiFA8dMdNtbCgsJ-EEfT9fjTV91BrfcHKN57e2vaLR2_UJEVExd6o9tdZg7vKGQklYZwV3REOaOQedKtUA==",
+          // eslint-disable-next-line camelcase
+          public_key: "key_1",
         }),
         {
           status: 200,
@@ -142,6 +145,8 @@ server.use(
       expect(body).toHaveProperty("encrypted");
       expect(body).toHaveProperty("domain_from", "domain1");
       expect(body).toHaveProperty("domain_to", "domain2");
+      // The key that the first transcryptor returned
+      expect(body).toHaveProperty("public_key", "key_1");
       expect(body).toHaveProperty("session_from", "session_2");
       expect(body).toHaveProperty("session_to", "test_session_2");
 
@@ -149,6 +154,8 @@ server.use(
         JSON.stringify({
           result:
             "gqmiHiFA8dMdNtbCgsJ-EEfT9fjTV91BrfcHKN57e2vaLR2_UJEVExd6o9tdZg7vKGQklYZwV3REOaOQedKtUA==",
+          // eslint-disable-next-line camelcase
+          public_key: "key_2",
         }),
         {
           status: 200,
@@ -167,9 +174,9 @@ server.use(
         // eslint-disable-next-line camelcase
         version_info: {
           // eslint-disable-next-line camelcase
-          protocol_version: "0.10.0",
+          protocol_version: "0.15.0",
           // eslint-disable-next-line camelcase
-          min_supported_version: "0.10.0",
+          min_supported_version: "0.15.0",
         },
       }),
       {
@@ -188,9 +195,9 @@ server.use(
         // eslint-disable-next-line camelcase
         version_info: {
           // eslint-disable-next-line camelcase
-          protocol_version: "0.10.0",
+          protocol_version: "0.15.0",
           // eslint-disable-next-line camelcase
-          min_supported_version: "0.10.0",
+          min_supported_version: "0.15.0",
         },
       }),
       {
@@ -296,6 +303,7 @@ describe("PaaS js client tests", () => {
     const service = await PseudonymService.new(config, auths);
     const result = await service.pseudonymize(
       encryptedPseudonym,
+      "key_0",
       sessions,
       domainFrom,
       domainTo,
