@@ -21,7 +21,7 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
-    name: test
+    name: build
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
