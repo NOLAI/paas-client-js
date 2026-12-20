@@ -64,7 +64,7 @@
     "@nolai/libpep-wasm": "^0.15"
   },
   "overrides": {
-    "glob": "^14.0.9",
+    "glob": "^15.0.0",
     "minimatch": "^11.0.13"
   }
 }
